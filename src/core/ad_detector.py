@@ -53,10 +53,24 @@ def _layer2_duration(info: M3U8Info, rule: AdDetectionRule):
         return abs(round(seg.duration) - baseline_dur) >= 2
 
     if info.discontinuity_positions:
+        # 断点密度守卫：DISCONTINUITY 过密时，通常是视频库的分片管理标记
+        # （如每 5 段一个断点），而非广告边界。此时基于断点的时长识别
+        # 会大量误删正常片段，应跳过第二层。
+        if len(info.discontinuity_positions) / n > 0.1:
+            return
+
         # 以 DISCONTINUITY 为边界，逐块判断
         boundaries = sorted(info.discontinuity_positions)
         if boundaries[-1] < n:
             boundaries.append(n)
+
+        # 预计算每个断点区间的块时长，用于判断短块的"孤立性"
+        # （广告块是被长正片块包围的孤立短块；而某些视频库用密集断点
+        #   管理分片，此时大量短块连续出现，并非广告）
+        block_durations: list[float] = []
+        for i in range(len(boundaries) - 1):
+            bseg = segments[boundaries[i]:boundaries[i + 1]]
+            block_durations.append(sum(s.duration for s in bseg) if bseg else 0.0)
 
         for i in range(len(boundaries) - 1):
             lo = boundaries[i]
@@ -65,7 +79,7 @@ def _layer2_duration(info: M3U8Info, rule: AdDetectionRule):
             if len(block) < 1:
                 continue
 
-            block_dur = sum(s.duration for s in block)
+            block_dur = block_durations[i]
             hit_target = any(
                 abs(block_dur - target) <= tolerance
                 for target in rule.typical_durations
@@ -78,10 +92,25 @@ def _layer2_duration(info: M3U8Info, rule: AdDetectionRule):
             is_head = (i == 0) and (boundaries[0] == 0) and len(info.discontinuity_positions) > 1
             # 尾块：最后一个断点之后的块，短块判断时排除，避免误判片尾
             is_tail_block = (i == len(boundaries) - 2)
-            # 短块：被断点包围、时长很短的中间块，多为中插广告
+
+            # 孤立性：短块需被"长块"（时长超过短块阈值）包围才可能是广告，
+            # 否则视为密集断点下的正常分片
+            prev_dur = None
+            if i == 0 and boundaries[0] > 0:
+                prev_dur = sum(s.duration for s in segments[:boundaries[0]])
+            elif i > 0:
+                prev_dur = block_durations[i - 1]
+            next_dur = block_durations[i + 1] if i + 1 < len(block_durations) else None
+            has_long_neighbor = (
+                (prev_dur is not None and prev_dur > rule.short_block_max_duration)
+                or (next_dur is not None and next_dur > rule.short_block_max_duration)
+            )
+
+            # 短块：被长正片块包围、时长很短的孤立中间块，多为中插广告
             is_short_block = (
                 (not is_head) and (not is_tail_block)
                 and (block_dur <= rule.short_block_max_duration)
+                and has_long_neighbor
             )
 
             if is_head:
